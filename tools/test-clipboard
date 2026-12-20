@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Isolated headless Wayland display and named Mac test pasteboard.
+set -eu
+cd "$(dirname "$0")/.."
+export XDG_RUNTIME_DIR=$(mktemp -d)
+unset DISPLAY WAYLAND_DISPLAY SWAYSOCK
+export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+sway -c /dev/null >"$XDG_RUNTIME_DIR/sway.log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; rm -rf -- "$XDG_RUNTIME_DIR"' EXIT
+for i in {1..60}; do
+  for f in "$XDG_RUNTIME_DIR"/wayland-*;do if [[ -S $f ]];then export WAYLAND_DISPLAY=${f##*/};break 2;fi;done
+  sleep .1
+done
+test -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-none}" || { tail -6 "$XDG_RUNTIME_DIR/sway.log";exit 1; }
+printf '双向 kvmless 🖱️\nsecond line\n' >"$XDG_RUNTIME_DIR/expect"
+wl-copy --type 'text/plain;charset=utf-8' <"$XDG_RUNTIME_DIR/expect"
+linux/followclip push --test
+printf 'different'|wl-copy
+linux/followclip pull --test
+wl-paste -n |cmp "$XDG_RUNTIME_DIR/expect" -
+linux/followclip clear-test --test
+echo 'Wayland to Mac and back OK'
+# Feed synthetic stable-input events to the real watcher, without switching video.
+cat >"$XDG_RUNTIME_DIR/journalctl" <<'MOCK'
+#!/usr/bin/env python3
+import json,sys,time,os,pathlib
+d=pathlib.Path(os.environ['XDG_RUNTIME_DIR'])
+def send(remote):
+    print(json.dumps(dict(MESSAGE='monitor: stable input remote='+remote,__CURSOR='test',__MONOTONIC_TIMESTAMP=int(time.monotonic()*1e6))),flush=True)
+if '--follow' not in sys.argv:
+    send('false')
+else:
+    for event in ('true','false'):
+        for _ in range(180):
+            if (d/event).exists():break
+            time.sleep(.1)
+        else:sys.exit(1)
+        send(event)
+MOCK
+chmod +x "$XDG_RUNTIME_DIR/journalctl"
+export PATH="$XDG_RUNTIME_DIR:$PATH"
+linux/followclip watch --test >"$XDG_RUNTIME_DIR/events" 2>&1 &
+watch=$!
+wait_for(){
+  for i in {1..120};do
+    if grep -q "$1" "$XDG_RUNTIME_DIR/events"; then return;fi
+    sleep .1
+  done
+  cat "$XDG_RUNTIME_DIR/events";kill "$watch" 2>/dev/null||true;exit 1
+}
+wait_for 'baseline Linux'
+printf 'switch test one'|wl-copy
+touch "$XDG_RUNTIME_DIR/true"
+wait_for 'tracking Mac'
+grep -q 'delivered to Mac' "$XDG_RUNTIME_DIR/events"
+printf 'switch test two'|wl-copy
+linux/followclip push --test
+printf 'placeholder'|wl-copy
+touch "$XDG_RUNTIME_DIR/false"
+wait_for 'delivered to Linux'
+wait "$watch" || true
+test "$(wl-paste -n)" = 'switch test two'
+linux/followclip clear-test --test
+echo 'Automatic clipboard with simulated switches OK'

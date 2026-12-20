@@ -1,0 +1,41 @@
+#!/bin/bash
+# Run on the Mac from a private staging directory containing player.c.
+set -euo pipefail
+cd "$(dirname "$0")"
+mode=${1:-check}
+case "$mode" in check|build|install) ;; *) exit 2 ;; esac
+dest="$HOME/.local/share/ser9-audio"
+test -x /opt/homebrew/bin/media-control || { echo 'Install media-control with Homebrew' >&2; exit 1; }
+/opt/homebrew/bin/media-control test
+if [[ $mode == check ]]; then
+    cmp player.c "$dest/player.c"
+    test -x "$dest/player"
+    shasum -a 256 "$dest/player.c" "$dest/player"
+    exit 0
+fi
+tmp=$(mktemp -d "$PWD/build.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+build=(clang -std=c11 -Wall -Wextra -O2 player.c -framework AudioUnit -framework AudioToolbox -o "$tmp/player")
+if [[ -x $HOME/.local/bin/dev-gate ]]; then
+    "$HOME/.local/bin/dev-gate" run --kind light --label kvm-player -- "${build[@]}"
+else
+    "${build[@]}"
+fi
+shasum -a 256 "$tmp/player"
+if [[ $mode == build ]]; then exit 0; fi
+mkdir -p "$dest"
+for file in player.c player; do
+    if [[ -L $dest/$file ]]; then echo "Unexpected symlink: $dest/$file" >&2; exit 1; fi
+done
+if cmp -s player.c "$dest/player.c" && cmp -s "$tmp/player" "$dest/player" && [[ -x $dest/player ]]; then
+    echo "Mac player already current"
+    exit 0
+fi
+backup=$(mktemp -d "$dest/previous.XXXXXXXX")
+for file in player.c player; do
+    if [[ -f $dest/$file ]]; then cp -p "$dest/$file" "$backup/"; fi
+done
+echo "Mac backup: $backup"
+install -m 600 player.c "$tmp/player.c"
+mv -f "$tmp/player" "$dest/player"
+mv -f "$tmp/player.c" "$dest/player.c"

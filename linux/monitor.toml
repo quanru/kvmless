@@ -1,0 +1,7 @@
+# Example read values on one Philips 279C9. Verify yours first.
+connector = "DP-2"
+client = 0
+local = 2
+remote = 17
+local_write = 0x3102
+# recovery_check = "/absolute/path/to/confirm-mac"

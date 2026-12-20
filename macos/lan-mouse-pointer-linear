@@ -1,0 +1,10 @@
+#!/bin/bash
+# Omarchy already accelerates motion. Limit the adjustment to the fork's virtual pointer.
+match='{"Product":"Lan Mouse Pointer","VendorID":4617,"ProductID":1,"PrimaryUsagePage":1,"PrimaryUsage":2}'
+while :; do
+  state=$(/usr/bin/hidutil property --matching "$match" --get HIDMouseAcceleration 2>/dev/null)
+  if [[ "$state" == *HIDMouseAcceleration* && "$state" != *-65536* ]]; then
+    /usr/bin/hidutil property --matching "$match" --set '{"HIDMouseAcceleration":-65536,"HIDPointerAcceleration":-65536}' >/dev/null
+  fi
+  sleep 3
+done

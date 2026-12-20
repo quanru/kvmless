@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Called by the monitor controller after repeated local DDC readings.
+set -euo pipefail
+[[ $# == 1 && $1 =~ ^[a-zA-Z0-9_-]+$ ]]
+[[ -f ${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/indicators/stay-awake ]]
+session=$(loginctl show-session auto -p Type -p Active -p LockedHint)
+for required in Type=wayland Active=yes LockedHint=no; do
+    grep -qx "$required" <<<"$session"
+done
+if pgrep -u "$UID" -x 'hyprlock|swaylock|gtklock' >/dev/null; then exit 1; fi
+hyprctl monitors all -j | jq -e --arg monitor "$1" '
+    length == 1 and .[0].name == $monitor and
+    .[0].disabled == false and .[0].dpmsStatus == false' >/dev/null
+hyprctl -q dispatch 'hl.dsp.dpms({action="on"})'

@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+cd "$(dirname "$0")/.."
+mkdir -p target
+set -eo pipefail
+t=$(mktemp -d)
+export XDG_RUNTIME_DIR="$t" WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 GDK_BACKEND=wayland GSK_RENDERER=cairo PYTHONPATH="$PWD/linux"
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK
+echo 'for_window [app_id="local.kvmless.Wizard"] floating enable' >"$t/config"
+sway -c "$t/config" >"$t/sway.log" 2>&1 &
+desktop=$!
+trap 'kill "$desktop" 2>/dev/null || true;wait "$desktop" || true;rm -rf "$t"' EXIT
+for i in {1..50};do for f in "$t"/wayland-*;do if [[ -S $f ]];then export WAYLAND_DISPLAY=${f##*/};break 2;fi;done;sleep .1;done
+test -S "$t/${WAYLAND_DISPLAY:-none}"
+GTK_A11Y=none timeout 12 dbus-run-session -- python3 - 2>target/gtk-log <<'PY'
+from wizard import Wizard,core,Gtk,GLib
+import subprocess,types
+app=Gtk.Application(application_id="local.kvmless.Wizard")
+peer=core.Receiver('Mac mini', '192.0.2.10',4243,'123456abcdef'*5+'0123')
+core.discover=lambda:[peer]
+def shot(n):
+ subprocess.run(['grim','target/wizard-'+str(n)+'.png'],check=True)
+def go(app):
+ import tray
+ from gi.repository import Gio
+ bus=app.get_dbus_connection()
+ info=Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.kde.StatusNotifierWatcher"><method name="RegisterStatusNotifierItem"><arg type="s"/></method></interface></node>')
+ bus.register_object('/StatusNotifierWatcher',info.interfaces[0],lambda *a:a[-1].return_value(None),None,None)
+ Gio.bus_own_name_on_connection(bus,tray.WATCHER,Gio.BusNameOwnerFlags.NONE,None,None)
+ w=Wizard(app,None)
+ def stages():
+  assert w.body.get_first_child().get_label().startswith("Mac mini")
+  shot(1)
+  w.choose(peer)
+  yield
+  shot(2)
+  w.ready(types.SimpleNamespace(fingerprint='abcdef0123456789'*4,tmp=types.SimpleNamespace(cleanup=lambda:None)))
+  yield
+  shot(3)
+  assert w.hide_button.get_visible()
+  w.hide_button.emit('clicked')
+  assert not w.window.get_visible()
+  bus.call(bus.get_unique_name(),tray.PATH,tray.ITEM,'Activate',GLib.Variant('(ii)',(0,0)),None,Gio.DBusCallFlags.NONE,2000,None,None)
+  yield
+  assert w.window.get_visible()
+  print('tray registered, hidden and restored')
+  from pathlib import Path
+  import os
+  core.ROOT=Path(os.environ['XDG_RUNTIME_DIR'])
+  (core.ROOT/'monitor.toml').touch()
+  w.options(('',set(),[]))
+  yield
+  switches=[item for item in w.body if isinstance(item,Gtk.CheckButton)]
+  assert len(switches)==4 and all(not item.get_active() and item.get_sensitive() for item in switches)
+  switches[2].set_active(True)
+  switches[1].set_active(True)
+  yield
+  shot(4)
+  (core.ROOT/'monitor.toml').unlink()
+  w.options(('',set(),[]))
+  assert [item.get_sensitive() for item in w.body if isinstance(item,Gtk.CheckButton)]==[True,True,False,False]
+  print('sharing settings OK')
+  w.session=None
+  w.window.close()
+  app.quit()
+ task=stages()
+ def step():
+  try:next(task)
+  except StopIteration:return False
+  return True
+ GLib.timeout_add(800,step)
+app.connect('activate',go)
+app.run([])
+PY
+montage target/wizard-{1,2,3}.png -tile 3x1 -geometry '420x520+0+0' -crop 530x605+375+60 -background '#202020' target/pages.jpg

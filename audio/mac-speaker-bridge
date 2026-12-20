@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -eu -o pipefail
+sink=mac_mini_speaker
+module=$(pactl list short modules | awk '$2=="module-null-sink" && $3=="sink_name=mac_mini_speaker" {print $1; exit}')
+if [[ -z $module ]]; then
+  module=$(pactl load-module module-null-sink sink_name="$sink" rate=48000 channels=2 sink_properties=device.description=Mac-mini-Speaker)
+fi
+trap 'pactl unload-module "$module" || true' EXIT
+pactl set-default-sink "$sink"
+offline_since=$SECONDS
+while pactl get-sink-volume "$sink" >/dev/null; do
+  # The remote player acknowledges startup on stdout; audio travels on stdin.
+  ready=$(parec --device="$sink.monitor" --raw --rate=48000 --channels=2 --format=s16le --latency-msec=10 |
+    ssh -T -o IPQoS=af41 -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 mac-mini 'exec ~/.local/share/ser9-audio/player' || true)
+  if [[ $ready == ready ]]; then
+    offline_since=$SECONDS
+  fi
+  if (( SECONDS - offline_since >= 3600 )); then
+    sleep 1800
+  else
+    sleep 180
+  fi
+done

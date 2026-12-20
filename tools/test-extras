@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Use a temporary pairing and mock service manager. Never read desktop media."""
+
+import os
+from pathlib import Path
+import sys
+import subprocess as sp
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
+import pairing as core
+import extras as x
+
+
+class Options(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = d = Path(tmp.name)
+        self.enterContext(patch.multiple(core, ROOT=d / "data", UNIT=d / core.SERVICE))
+        core.ROOT.mkdir()
+        core.UNIT.write_text("Environment=KVMLESS_RECEIVER_SHA256=" + "ab" * 32)
+        os.link(core.UNIT, core.ROOT / "unit")
+        (core.ROOT / "monitor.toml").touch()
+        self.system = self.enterContext(patch.object(core, "system"))
+        self.system.return_value.stdout = b"not-found"
+        self.ssh = self.enterContext(patch.object(x.sp, "run"))
+        self.ssh.return_value.returncode = 0
+        self.enterContext(patch.object(x.sp, "check_output", return_value=b""))
+        self.enterContext(patch.object(x.shutil, "which", return_value="/mock"))
+        self.host = "tester@mac.local"
+
+    def save(self, *keys):
+        x.apply(core, self.host, set(keys))
+
+    def test_direct(self):
+        with (
+            patch.object(x.direct, "capabilities", return_value=(7, 7)),
+            patch.object(
+                x.shutil,
+                "which",
+                side_effect=lambda cmd: None if cmd == "ssh" else "/mock",
+            ),
+        ):
+            x.apply(core, "", set(x.FEATURES))
+        self.assertEqual(x.settings(core), ("", set(x.FEATURES)))
+        for name in x.FEATURES:
+            source = (core.ROOT / name / "run").read_text()
+            self.assertIn("direct.py", source)
+            self.assertNotIn(" ssh ", source)
+            self.assertNotIn("'ssh'", source)
+            self.assertTrue((core.ROOT / name / "direct.py").is_file())
+            if name == "clipboard":
+                compile(source, name, "exec")
+            else:
+                with sp.Popen(["bash", "-n"], stdin=sp.PIPE) as proc:
+                    proc.communicate(source.encode())
+                    self.assertEqual(proc.returncode, 0)
+        with self.assertRaises(ValueError):
+            self.save("pause")
+        x.apply(core, "", set())
+        self.ssh.assert_not_called()
+
+    def test_permissions(self):
+        for mask, available in [(1, 7), (7, 3), (0, 0)]:
+            with (
+                patch.object(x.direct, "capabilities", return_value=(mask, available)),
+                self.assertRaises(ValueError),
+            ):
+                x.apply(core, "", {"clipboard"})
+        with (
+            patch.object(x.direct, "capabilities", side_effect=OSError),
+            self.assertRaises(ValueError),
+        ):
+            x.apply(core, "", {"speaker"})
+        self.system.assert_not_called()
+        self.ssh.assert_not_called()
+
+    def test_options(self):
+        self.save(*x.FEATURES)
+        self.assertEqual(x.settings(core), (self.host, set(x.FEATURES)))
+        for name in x.FEATURES:
+            run = (core.ROOT / name / "run").read_text()
+            self.assertIn("StrictHostKeyChecking=yes", run)
+            self.assertIn("ab" * 32, run)
+            self.assertIn(self.host, run)
+            self.assertIn(x.FEATURES[name][3], run)
+            if name == "clipboard":
+                compile(run, name, "exec")
+            else:
+                with sp.Popen(["bash", "-n"], stdin=sp.PIPE) as proc:
+                    proc.communicate(run.encode())
+                    self.assertEqual(proc.returncode, 0)
+        self.ssh.reset_mock()
+        self.save("pause")
+        self.assertEqual(x.settings(core), (self.host, {"pause"}))
+        self.save()
+        self.ssh.assert_not_called()
+        self.assertTrue(core.owned())
+
+    def test_unpair(self):
+        self.save("clipboard", "speaker")
+        core.remove()
+        for name in x.FEATURES:
+            self.assertFalse(x.path(core, name).exists())
+
+    def test_edge(self):
+        (core.ROOT / "monitor.toml").unlink()
+        for name in ("pause", "clipboard"):
+            with self.assertRaises(ValueError):
+                self.save(name)
+        self.ssh.assert_not_called()
+        self.save("speaker")
+
+    def test_refuse_alias(self):
+        for host in ("-oProxyCommand=bad", "a;whoami", "a b", "a\nb", "m@-host"):
+            with self.assertRaises(ValueError):
+                x.apply(core, host, {"speaker"})
+        self.ssh.assert_not_called()
+
+    def test_offline_or_mismatch(self):
+        for code in (41, 42, 43, 44, 255):
+            self.ssh.return_value.returncode = code
+            with self.assertRaises(ValueError):
+                self.save(*x.FEATURES)
+            self.assertEqual(x.settings(core), ("", set()))
+        self.system.assert_not_called()
+
+    def test_existing_service(self):
+        legacy = self.d / "followclip.service"
+        legacy.write_text("keep")
+        with self.assertRaises(ValueError):
+            self.save("clipboard")
+        self.assertEqual(legacy.read_text(), "keep")
+
+    def test_changed_unit(self):
+        self.save("pause")
+        unit = x.path(core, "pause")
+        unit.unlink()
+        unit.write_text("keep")
+        self.system.reset_mock()
+        with self.assertRaises(ValueError):
+            core.remove()
+        self.system.assert_not_called()
+        self.assertEqual(unit.read_text(), "keep")
+        self.assertTrue(core.owned())
+
+    def test_rollback(self):
+        self.save("speaker")
+
+        def fail(action, *args):
+            if action == "is-active":
+                raise OSError("could not start")
+            return sp.CompletedProcess([], 0, b"not-found")
+
+        self.system.side_effect = fail
+        with self.assertRaises(OSError):
+            self.save("pause", "clipboard")
+        self.assertEqual(x.settings(core), (self.host, {"speaker"}))
+        self.assertTrue(core.owned())
+        self.assertFalse(x.path(core, "pause").exists())
+        self.assertFalse(x.path(core, "clipboard").exists())
+
+    def test_speaker_cleanup(self):
+        self.save("speaker")
+        for name, cmd in {
+            "pactl": """case "$1" in
+list) ;;
+load-module) echo 42 ;;
+get-sink-volume) test ! -e "$STATE/done" ;;
+get-default-sink) cat "$STATE/default" ;;
+set-default-sink) echo "$2" > "$STATE/default" ;;
+unload-module) echo "$2" > "$STATE/unloaded" ;;
+esac""",
+            "parec": "printf silence",
+            "ssh": """cat > "$STATE/stream"
+echo ready""",
+            "sleep": """echo "$1" > "$STATE/done" """,
+        }.items():
+            file = self.d / name
+            file.write_text("#!/bin/bash\n" + cmd)
+            file.chmod(0o700)
+        (self.d / "default").write_text("headphones")
+        with sp.Popen(
+            [core.ROOT / "speaker/run"],
+            env=dict(os.environ, PATH=str(self.d) + ":/usr/bin", STATE=str(self.d)),
+        ) as proc:
+            self.assertEqual(proc.wait(timeout=5), 0)
+        for name, expected in {
+            "default": "headphones",
+            "stream": "silence",
+            "unloaded": "42",
+            "done": "180",
+        }.items():
+            self.assertEqual((self.d / name).read_text().strip(), expected)
+
+    def test_pause_events(self):
+        self.save("pause")
+        for name, cmd in {
+            "journalctl": """if [[ "$*" == *--follow* ]]; then
+for value in false true true false; do echo "monitor: stable input remote=$value"; done
+fi""",
+            "busctl": """case "$*" in
+*list) echo org.mpris.MediaPlayer2.fake ;;
+*get-property*) echo 's "Playing"' ;;
+*Pause) echo linux >> "$EVENTS" ;;
+esac""",
+            "ssh": """echo mac >> "$EVENTS" """,
+        }.items():
+            file = self.d / name
+            file.write_text("#!/bin/bash\n" + cmd)
+            file.chmod(0o700)
+        events = self.d / "events"
+        with sp.Popen(
+            [core.ROOT / "pause/run"],
+            env=dict(os.environ, PATH=str(self.d) + ":/usr/bin", EVENTS=str(events)),
+            stdout=sp.DEVNULL,
+        ) as proc:
+            self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(events.read_text().splitlines(), ["linux", "mac"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p target/dist
+d=$(mktemp -d)
+trap 'rm -rf -- "$d"' EXIT
+p="$d/kvmless"
+mkdir -p "$p/tools" "$p/macos"
+mkdir -p "$p/skills"
+cp -r skills/kvmless-setup "$p/skills/"
+cp -r linux media "$p/"
+mkdir -p "$p/audio"
+cp audio/mac-speaker-bridge "$p/audio/"
+cp tools/{status,test-guard,test-follow,test-clipboard,test-pairing,test-wizard,test-extras} "$p/tools/"
+cp FOLLOWKVM.md "$p/README.md"
+cp FOLLOWKVM.zh-CN.md MONITORS.zh-CN.md WINDOWS.zh-CN.md VERSION LICENSE MONITORS.md WINDOWS.md "$p/"
+cp macos/install-clipboard.command "$p/macos/"
+find "$p" -type d -name __pycache__ -prune -exec rm -rf '{}' +
+install -m755 target/linux/debug/lan-mouse "$p/linux/lan-mouse"
+strip "$p/linux/lan-mouse"
+"$p/linux/lan-mouse" --version
+"$p/tools/test-guard"
+"$p/tools/test-follow" >"$d/tests" 2>&1 || { tail "$d/tests";exit 1; }
+tar -C "$d" --owner=0 --group=0 -czf target/dist/kvmless-Linux-x86_64.tar.gz kvmless

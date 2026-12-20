@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=$(cat VERSION)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+export PATH="/opt/homebrew/bin:$PATH"
+export LIBGIT2_NO_PKG_CONFIG=1
+export CARGO_PROFILE_DEV_DEBUG=0
+cargo rustc --locked --manifest-path lan-mouse/Cargo.toml --no-default-features --bin lan-mouse -j 2 -- -C link-arg=-Wl,-dead_strip_dylibs
+mkdir -p target
+stage=$(mktemp -d "$PWD/target/mac.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/kvmless.app"
+mkdir -p "$app/Contents/MacOS"
+cp lan-mouse/target/debug/lan-mouse "$app/Contents/MacOS/"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>kvmless</string>
+<key>CFBundleIdentifier</key><string>local.omarchy.kvm.receiver</string>
+<key>CFBundleExecutable</key><string>lan-mouse</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Receive keyboard and mouse events from your paired computer.</string>
+<key>NSInputMonitoringUsageDescription</key><string>Support keyboard and mouse sharing.</string>
+</dict></plist>
+PLIST
+clang -mmacosx-version-min=15.0 -O2 -std=c11 audio/player.c -framework AudioUnit -framework AudioToolbox -o "$stage/player"
+strip -x "$app/Contents/MacOS/lan-mouse"
+codesign --force --sign - "$app"
+codesign --force --sign - "$stage/player"
+codesign --verify --strict "$app"
+codesign --verify --strict "$stage/player"
+"$app/Contents/MacOS/lan-mouse" --version
+otool -L "$app/Contents/MacOS/lan-mouse" "$stage/player"
+if otool -L "$app/Contents/MacOS/lan-mouse" "$stage/player" | grep -Eq "^[[:space:]]+/(opt|usr/local)/"; then echo "External library dependency" >&2; exit 1; fi
+cp LICENSE "$stage/"
+COPYFILE_DISABLE=1 tar -C "$stage" -czf target/receiver-arm64.tar.gz 'kvmless.app' player LICENSE

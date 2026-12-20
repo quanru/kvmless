@@ -1,0 +1,11 @@
+#!/bin/sh
+base=$(dirname "$0")
+if [ "$#" = 0 ]; then set -- gui; fi
+case "$1" in
+  --version|-V) printf 'kvmless '; cat "$base/../VERSION"; exit $? ;;
+  -h|--help)
+    echo 'kvmless [gui [--connector DP-2] | discover | pair --id ID [--edge] | status | unpair]'
+    exec "$base/followkvm" --help ;;
+  gui|discover|pair|unpair|status) exec python3 "$base/pairing.py" "$@" ;;
+  *) exec "$base/followkvm" "$@" ;;
+esac

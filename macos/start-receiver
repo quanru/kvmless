@@ -1,0 +1,6 @@
+#!/bin/bash
+# Run in a logged-in Mac GUI session with a signed receiver and GUI build.
+set -eu
+[[ $# == 2 && -x $1 && -x $2 ]] || { echo 'usage: start-receiver /path/to/lan-mouse /path/to/signed/Receiver' >&2;exit 2; }
+export LAN_MOUSE_HID_HELPER="$2" LAN_MOUSE_HID_POINTER=1
+exec "$1"

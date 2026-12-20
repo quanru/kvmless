@@ -1,0 +1,18 @@
+name: Linux checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libssl-dev pkg-config python3-cryptography
+      - run: rustup toolchain install 1.96.0 --profile minimal
+      - run: cargo +1.96.0 test --locked --manifest-path lan-mouse/Cargo.toml --lib --no-default-features --features layer_shell_capture,wlroots_emulation
+      - run: RUSTUP_TOOLCHAIN=1.96.0 portable/build-linux
+      - run: tools/test-guard
+      - run: tools/test-pairing
+      - run: tools/test-extras

@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Verify new-install and rollback paths without taking over a real monitor."""
+import argparse
+import importlib.util
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+project = Path(__file__).resolve().parents[1]
+loader = SourceFileLoader("kit", str(project / "setup"))
+kit = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+loader.exec_module(kit)
+
+
+class Installation(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        home = Path(directory.name)
+        root = home / ".local/share/omarchy-kvm"
+        self.args = argparse.Namespace(mac="test-mac", ip="192.0.2.12", input_only=False)
+        self.remote = []
+        for change in [
+            patch.dict(kit.os.environ, {"XDG_RUNTIME_DIR": str(home)}),
+            patch.multiple(kit, HOME=home, ROOT=root, UNITS=home / ".config/systemd/user",
+                           RECEIPT=root / "installation.json"),
+            patch.object(kit.shutil, "which", return_value=None),
+            patch.object(kit, "doctor", return_value=("DP-3", "8", 2)),
+            patch.object(kit, "stable", side_effect=[17, 2]),
+            patch.object(kit, "mac", side_effect=self.mac),
+            patch.object(kit, "systemctl"),
+            patch.object(kit.time, "sleep"),
+            patch.object(kit, "output", return_value="local"),
+        ]:
+            change.start()
+            self.addCleanup(change.stop)
+
+    def mac(self, host, action, arg="", stream=None):
+        self.remote.append(action)
+        if action == "install":
+            with tarfile.open(fileobj=stream) as archive:
+                self.assertNotIn("sender.pem", archive.getnames())
+                self.assertEqual("player" in archive.getnames(), not self.args.input_only)
+                self.assertIn("kvmless.app/Contents/MacOS/lan-mouse", archive.getnames())
+                self.assertIn(b"authorized_fingerprints", archive.extractfile("receiver.toml").read())
+
+    def test_full(self):
+        kit.install(self.args)
+        for name in kit.SERVICES:
+            unit = (kit.UNITS / name).read_text()
+            self.assertNotIn("gate.py", unit)
+            self.assertIn("%h/.local/share/omarchy-kvm/", unit)
+        self.assertIn("test-mac", (kit.ROOT / "mac-speaker-bridge").read_text())
+        self.assertIn("test-mac", (kit.ROOT / "kvm-pause-media").read_text())
+        self.assertEqual((kit.ROOT / "sender.pem").stat().st_mode & 0o777, 0o400)
+        with self.assertRaises(ValueError):
+            kit.install(self.args)
+        kit.uninstall()
+        self.assertFalse(kit.ROOT.exists())
+        self.assertFalse(any(kit.UNITS.iterdir()))
+        self.assertEqual(self.remote, ["preflight", "install", "uninstall"])
+
+    def test_discover_address(self):
+        self.args.ip = None
+        kit.output.side_effect = lambda *cmd: (
+            "192.0.2.1 5555 192.0.2.40 22" if cmd[0] == "ssh" else "local")
+        kit.install(self.args)
+        self.assertIn("192.0.2.40", (kit.ROOT / "omarchy-bridge.toml").read_text())
+        kit.uninstall()
+
+    def test_wrong_return_input(self):
+        kit.stable.side_effect = [17, 18]
+        with self.assertRaises(ValueError):
+            kit.install(self.args)
+        self.assertFalse(kit.ROOT.exists())
+        self.assertEqual(self.remote, ["preflight"])
+
+    def test_replaced_unit(self):
+        kit.install(self.args)
+        unit = kit.UNITS / kit.SERVICES[0]
+        unit.write_text("another installation")
+        with self.assertRaises(ValueError):
+            kit.uninstall()
+        self.assertTrue(kit.ROOT.exists())
+        self.assertNotIn("uninstall", self.remote)
+
+    def test_input_only(self):
+        self.args.input_only = True
+        kit.install(self.args)
+        self.assertFalse((kit.ROOT / "mac-speaker-bridge").exists())
+        self.assertFalse((kit.UNITS / kit.SERVICES[1]).exists())
+        kit.uninstall()
+
+    def test_rollback(self):
+        def fail(action, *args):
+            if action == "enable":
+                raise subprocess.CalledProcessError(1, "systemctl")
+        kit.systemctl.side_effect = fail
+        with self.assertRaises(subprocess.CalledProcessError):
+            kit.install(self.args)
+        self.assertFalse(kit.ROOT.exists())
+        self.assertIn("uninstall", self.remote)
+
+    def test_existing(self):
+        kit.UNITS.mkdir(parents=True)
+        existing = kit.UNITS / kit.SERVICES[0]
+        existing.write_text("existing service")
+        with self.assertRaises(ValueError):
+            kit.install(self.args)
+        self.assertEqual(existing.read_text(), "existing service")
+        self.assertFalse(self.remote)
+
+
+unittest.main()

@@ -1,0 +1,133 @@
+#!/usr/bin/env python3
+"""Read-only DDC probe and fresh-install wizard. No input writes."""
+import argparse, ipaddress, os, re, shutil, subprocess, sys, time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+def connector(request, drm=Path('/sys/class/drm')):
+    found = {}
+    for p in drm.glob('card*-*'):
+        if (p/'status').is_file() and (p/'status').read_text().strip() == "connected":
+            name = p.name.split('-', 1)[1]
+            buses = [int(x.name[4:]) for x in p.glob('i2c-*') if x.name[4:].isdigit()]
+            found.setdefault(name, []).extend(buses)
+    if not request and len(found) == 1:
+        request = next(iter(found))
+    if request not in found or len(found[request]) != 1:
+        raise ValueError(f'Cannot identify a single connector and I²C bus. Found {found}. Try --connector DP-2. Multiple buses per connector are unsupported.')
+    return request, found[request][0]
+
+def read(bus):
+    try:
+        p = subprocess.run(['ddcutil','--bus',str(bus),'getvcp','60','--terse'],
+                           capture_output=True,text=True,timeout=4)
+    except subprocess.TimeoutExpired:
+        return None
+    m = re.fullmatch(r'VCP 60 SNC x([0-9a-fA-F]{2,4})',p.stdout.strip())
+    if p.returncode or not m or not 0 < int(m[1],16) < 65535:
+        return None
+    return int(m[1],16)
+
+def stable(bus, seconds, excluding=None):
+    end = time.monotonic() + seconds
+    previous = None
+    while time.monotonic() < end:
+        value = read(bus)
+        if value is not None and value != excluding and value == previous:
+            return value
+        previous = value
+        time.sleep(.9)
+    raise ValueError('No stable input reading. Check DDC/CI, I²C access and cables on both inputs. Settings unchanged.')
+
+def calibrate(bus, local):
+    print('Switch to the Mac for about 12 seconds, then return to Linux. Allow up to 60 seconds per step.',flush=True)
+    remote = stable(bus,60,local)
+    if stable(bus,60,remote) != local:
+        raise ValueError('Original input not detected. Settings unchanged.')
+    return remote
+
+def install(name, local, remote, address, port, binary):
+    home = Path.home()
+    cfg = home/'.config/lan-mouse'
+    if local == remote or not re.fullmatch('[a-zA-Z0-9_-]+',name):
+        raise ValueError('Invalid input or connector')
+    address = str(ipaddress.ip_address(address))
+    if not 1 <= port <= 65535:
+        raise ValueError('Invalid port')
+    bridge = (ROOT/'omarchy-bridge.toml').read_text().replace('192.0.2.10',address).replace('port = 4243',f'port = {port}')
+    subprocess.run([ROOT/'install-new',binary],check=True)
+    (cfg/'monitor.toml').write_text(f'connector = "{name}"\nclient = 0\nlocal = {local}\nremote = {remote}\n')
+    (cfg/'omarchy-bridge.toml').write_text(bridge)
+    subprocess.run(['systemctl','--user','daemon-reload'],check=True)
+    subprocess.run(['systemctl','--user','enable','--now','lan-mouse-omarchy.service'],check=True)
+    print('Sender started. Verify the sender fingerprint on the Mac before accepting.')
+
+def receive(binary, port):
+    import tempfile
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError('Use a package with linux/lan-mouse or specify --binary.')
+    if not 1024 <= port <= 65535:
+        raise ValueError('Use a port between 1024 and 65535.')
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if not runtime or not os.environ.get('WAYLAND_DISPLAY'):
+        raise ValueError('Start from a Wayland desktop with virtual input support.')
+    if (Path(runtime) / 'lan-mouse-socket.sock').exists():
+        raise ValueError('LAN Mouse is already running on this desktop.')
+    fingerprint = sys.stdin.readline().strip().lower() if not sys.stdin.isatty() else input(
+        'Verify and paste the Windows sender SHA-256 fingerprint here ').strip().lower()
+    if not re.fullmatch(r'(?:[0-9a-f]{2}:){31}[0-9a-f]{2}',fingerprint):
+        raise ValueError('Enter the full SHA-256 fingerprint.')
+    env = os.environ.copy()
+    env.pop('LAN_MOUSE_MONITOR', None)
+    with tempfile.TemporaryDirectory(prefix='kvmless-', dir=runtime) as tmp:
+        config = Path(tmp) / 'receiver.toml'
+        config.write_text(f'port = {port}\n[authorized_fingerprints]\n"{fingerprint}" = "Windows"\n')
+        # Supply an XKB map only if the compositor has no local keyboard.
+        env['KVMLESS_RECEIVER_KEYMAP'] = str(Path(tmp) / 'fallback.xkb')
+        if shutil.which('xkbcli'):
+            xkb = subprocess.run(['xkbcli', 'compile-keymap', '--layout', os.environ.get('XKB_DEFAULT_LAYOUT') or 'us'],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=8)
+            if xkb.returncode == 0 and xkb.stdout.startswith(b'xkb_keymap'):
+                Path(env['KVMLESS_RECEIVER_KEYMAP']).write_bytes(xkb.stdout.rstrip(b'\x00') + b'\x00')
+        command = [binary.resolve(), '--config', config, '--cert-path', Path(tmp)/'receiver.pem',
+                   '--emulation-backend','wlroots','--capture-backend','layer-shell','daemon']
+        print(f'Authorization lasts for this session on UDP {port}. Press Ctrl+C to exit.',flush=True)
+        try:
+            subprocess.run(command, env=env, check=True)
+        except KeyboardInterrupt:
+            pass
+
+def main():
+    p = argparse.ArgumentParser(prog="kvmless", description=__doc__)
+    p.add_argument('mode',choices=['check','calibrate','install','receive'],nargs='?',default='check')
+    p.add_argument('--connector')
+    p.add_argument('--mac',type=ipaddress.ip_address)
+    p.add_argument('--port',type=int,default=4243)
+    p.add_argument('--binary',type=Path,default=ROOT/'lan-mouse')
+    a=p.parse_args()
+    if a.mode == 'receive':
+        return receive(a.binary, a.port)
+    if not shutil.which('ddcutil'):
+        raise ValueError('Missing ddcutil')
+    if a.mode=='install':
+        if not a.mac or not os.access(a.binary,os.X_OK) or not a.binary.is_file():
+            raise ValueError('Specify --mac IP and provide linux/lan-mouse or a --binary path.')
+        missing=[c for c in ['hyprctl','systemctl','jq','loginctl','pgrep'] if not shutil.which(c)]
+        if missing: raise ValueError(f'Missing {missing}')
+        if (Path.home()/'.config/lan-mouse').exists():
+            raise ValueError('Existing LAN Mouse settings preserved. Use check or calibrate for read-only tests.')
+    name,bus=connector(a.connector)
+    local=stable(bus,10)
+    print(f'{name} / i2c-{bus} stable input 0x{local:02x}')
+    if a.mode=='check':
+        print('Only the current input was checked. Run calibrate from Linux for a round trip.')
+        return
+    remote=calibrate(bus,local)
+    print(f'Round trip passed. Linux={local}, Mac={remote}. Test the keyboard and mouse.')
+    if a.mode=='install':
+        install(name,local,remote,a.mac,a.port,a.binary.resolve())
+
+if __name__=='__main__':
+    try: main()
+    except (ValueError,OSError,subprocess.SubprocessError) as e:
+        sys.exit(str(e))

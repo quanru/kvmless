@@ -1,0 +1,79 @@
+#!/bin/bash
+# Invoked over a previously authenticated SSH connection.
+set -euo pipefail
+umask 077
+root="$HOME/.local/share/omarchy-kvm"
+label=local.omarchy.kvm.receiver
+plist="$HOME/Library/LaunchAgents/$label.plist"
+domain="gui/$(id -u)"
+app="$root/kvmless.app"
+receiver="$app/Contents/MacOS/lan-mouse"
+main() {
+case "$1" in
+  doctor)
+    [[ $(uname -sm) == "Darwin arm64" ]] || { echo "Apple Silicon Mac required"; exit 1; }
+    [[ $(sw_vers -productVersion | cut -d. -f1) -ge 15 ]] || exit 1
+    launchctl print "$domain" >/dev/null || { echo "Sign in to the Mac desktop"; exit 1; }
+    if [[ $2 == full ]]; then
+        test -x /opt/homebrew/bin/media-control || { echo "On the Mac run brew install --formula media-control"; exit 1; }
+        /opt/homebrew/bin/media-control get --no-artwork >/dev/null
+    fi
+    echo "Mac desktop and dependencies ready"
+    ;;
+  status)
+    launchctl print "$domain/$label" | grep -F 'state = running'
+    ;;
+  preflight)
+    if [[ -e $root || -L $root || -e $plist || -L $plist ]] || pgrep -x lan-mouse >/dev/null; then
+        echo "Existing Mac receiver or files detected. Check the installation." >&2
+        exit 1
+    fi
+    ;;
+  install)
+    main preflight
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/.local/share"
+    mkdir "$root"
+    echo "$2" > "$root/install-id"
+    tar -xf - -C "$root"
+    codesign --verify --strict "$app"
+    test -x "$receiver"
+    if [[ -e $root/player ]]; then
+        codesign --verify --strict "$root/player"
+        test -x "$root/player"
+    fi
+    # Build the plist outside LaunchAgents before atomically linking it in.
+    draft="$root/agent.plist"
+    plutil -create xml1 "$draft"
+    plutil -insert Label -string "$label" "$draft"
+    plutil -insert ProgramArguments -array "$draft"
+    index=0
+    for arg in "$receiver" --config "$root/receiver.toml" --cert-path "$root/receiver.pem" daemon; do
+        plutil -insert "ProgramArguments.$index" -string "$arg" "$draft"
+        index=$((index + 1))
+    done
+    plutil -insert RunAtLoad -bool true "$draft"
+    plutil -insert KeepAlive -bool true "$draft"
+    plutil -insert ThrottleInterval -integer 10 "$draft"
+    plutil -lint "$draft"
+    ln "$draft" "$plist"
+    launchctl bootstrap "$domain" "$plist"
+    sleep 1
+    main status
+    ;;
+  uninstall)
+    if [[ ! -e $root && ! -e $plist ]]; then exit 0; fi
+    [[ ! -L $root && -f $root/install-id && $(cat "$root/install-id") == "$2" ]] || exit 1
+    if [[ -e $plist && ! $plist -ef $root/agent.plist ]]; then
+        echo 'Login item replaced. Check it manually.' >&2
+        exit 1
+    fi
+    if launchctl print "$domain/$label" >/dev/null 2>&1; then
+        launchctl bootout "$domain/$label"
+    fi
+    rm -f "$plist"
+    mv "$root" "$(mktemp -d "$HOME/.local/share/kvm-backup.XXXXXXXX")/receiver"
+    ;;
+  *) exit 2 ;;
+esac
+}
+main "$@"

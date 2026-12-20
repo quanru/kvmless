@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -eu
+hyprctl monitors all -j | jq 'map({name,model,width,height,scale,dpmsStatus,disabled})'
+systemctl --user is-active lan-mouse-omarchy.service || true
+journalctl --user -u lan-mouse-omarchy.service --since '2 hours ago' --no-pager -o short-iso -g 'display-health:|monitor: stable input|monitor: recovery' -n 20
+journalctl --user -u phl-link-trace.service --since '2 hours ago' --no-pager -o short-iso -g 'dpms=' -n 12

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")"
+bin=${1:-../lan-mouse/target/debug/lan-mouse}
+dest="$HOME/.local/lib/lan-mouse"
+cfg="$HOME/.config/lan-mouse"
+units="$HOME/.config/systemd/user"
+unit=lan-mouse-omarchy.service
+test -x "$bin"
+for path in "$dest" "$cfg" "$units/$unit" "$units/$unit.d"; do
+  if [[ -e $path || -L $path ]]; then echo "Existing path, refusing to overwrite $path" >&2;exit 1;fi
+done
+umask 077
+mkdir -p "$dest" "$cfg" "$units/$unit.d"
+install -m700 "$bin" "$dest/lan-mouse"
+install -m700 display-guard confirm-mac "$dest/"
+install -m600 monitor.toml omarchy-bridge.toml "$cfg/"
+install -m600 "$unit" "$units/"
+install -m600 guard.conf "$units/$unit.d/"
+echo "Installed inactive templates. Edit $cfg before starting. Pointer scaling is opt-in."

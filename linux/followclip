@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Transfer UTF-8 text only. No clipboard contents in logs, files or arguments."""
+import argparse, hashlib, json, os, re, subprocess as sp, sys, time
+
+LIMIT=256*1024
+class Skip(Exception): pass
+
+def run(cmd, data=b''):
+    p=sp.run(cmd,input=data,stdout=sp.PIPE,stderr=sp.PIPE if cmd[0]=='wl-paste' else sp.DEVNULL,timeout=6)
+    if p.returncode==3 or (cmd[0]=='wl-paste' and p.returncode and b'No selection' in p.stderr): raise Skip
+    if p.returncode: raise RuntimeError(cmd[0])
+    return p.stdout
+
+def valid(data):
+    if not data or len(data)>LIMIT or b'\x00' in data:
+        raise Skip
+    try: data.decode('utf-8')
+    except UnicodeDecodeError: raise Skip
+    return data
+
+def local():
+    types=run(['wl-paste','--list-types']).lower().splitlines()
+    if any(x in typ for typ in types for x in
+           (b'password',b'concealed',b'secret',b'sensitive',b'keepass',b'1password',
+            b'transient',b'text/uri-list',b'copied-files',b'x-kde-passwordmanagerhint')):
+        raise Skip
+    if not any(t.startswith(b'text/plain') or t==b'utf8_string' for t in types):
+        raise Skip
+    return valid(run(['wl-paste','-n','-t','text']))
+
+def remote(op,data=b''):
+    assert op in ('read','write','version','clear')
+    if op=='clear' and not args.test: raise Skip
+    command='"$HOME/.local/bin/followkvm-clipboard" '+op+(' --test' if args.test else '')
+    return run(['ssh','-T','-oBatchMode=yes','-oStrictHostKeyChecking=yes','-oConnectTimeout=3',
+                args.host,command],data)
+
+def mark(mac):
+    try:
+        if mac:
+            value=remote('version').strip()
+            return value if value.isdigit() else None
+        return hashlib.sha256(local()).digest()
+    except Skip:return None if mac else b'empty'
+    except (RuntimeError,sp.TimeoutExpired):return None
+
+def transfer(mac, expected=None):
+    if mac:
+        data=valid(remote('read'))
+        if expected is not None and expected!=mark(True):raise Skip
+        run(['wl-copy','--type','text/plain;charset=utf-8'],data)
+    else:
+        data=local()
+        if expected is not None and hashlib.sha256(data).digest()!=expected:raise Skip
+        remote('write',data)
+
+def follow(seed=True):
+    cmd=['journalctl','--user','-b','-u','lan-mouse-omarchy.service','-o','json','--no-pager']
+    match='--grep=monitor: stable input remote=(true|false)$'
+    active=base=None
+    previous=sp.run(cmd+['-n','1',match],stdout=sp.PIPE).stdout.strip() if seed else b''
+    flags=['--follow','-n','0']
+    if previous:
+        last=json.loads(previous)
+        active=last['MESSAGE'].endswith('remote=true')
+        base=mark(active)
+        flags=['--follow','--after-cursor='+last['__CURSOR'],'--lines=all']
+        print('baseline '+('Mac' if active else 'Linux')+(' (unavailable)' if base is None else ''),flush=True)
+    with sp.Popen(cmd+flags,stdout=sp.PIPE) as events:
+        for line in events.stdout:
+            item=json.loads(line)
+            if not re.search(r'monitor: stable input remote=(true|false)$',item.get('MESSAGE','')):continue
+            mac=item['MESSAGE'].endswith('remote=true')
+            if active==mac:
+                base=mark(mac)
+                continue
+            fresh=0<=time.monotonic()-int(item['__MONOTONIC_TIMESTAMP'])/1e6<5
+            if active is not None and base is not None and fresh:
+                try:
+                    current=mark(active)
+                    if current is not None and current!=base and current!=b'empty':
+                        transfer(active,current)
+                        print('text delivered to '+('Mac' if mac else 'Linux'),flush=True)
+                except (Skip,RuntimeError,sp.TimeoutExpired,OSError):
+                    print('transfer skipped',flush=True)
+            active,base=mac,mark(mac)
+            print('tracking '+('Mac' if mac else 'Linux')+(' (unavailable)' if base is None else ''),flush=True)
+    raise RuntimeError('journal ended')
+
+if __name__=='__main__':
+    p=argparse.ArgumentParser()
+    p.add_argument('action',choices=['push','pull','watch','clear-test'])
+    p.add_argument('--host',default=os.environ.get('FOLLOWKVM_HOST','mac-mini'))
+    p.add_argument('--test',action='store_true')
+    args=p.parse_args()
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]*',args.host):p.error('invalid SSH alias')
+    try:
+        if args.action=='watch':follow()
+        elif args.action=='clear-test':remote('clear')
+        else:transfer(args.action=='pull')
+    except Skip:sys.exit('No eligible plain text')
+    except (RuntimeError,OSError,sp.TimeoutExpired):sys.exit('Transfer failed. Check SSH, helper and Wayland session.')

@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mode=${1:-check}
+case "$mode" in check|build|install) ;; *) echo 'Usage: tools/av [check|build|install]' >&2; exit 2 ;; esac
+umask 077
+ssh_options=(-T -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes)
+# Extract only these two project files into a new directory on the Mac.
+tar -C audio -cf - player.c install-mac |
+    ssh "${ssh_options[@]}" mac-mini '
+        set -eu
+        mkdir -p ~/.local/share
+        staging=$(mktemp -d ~/.local/share/kvm-stage.XXXXXXXX)
+        cleanup() { rm -rf -- "$staging"; }
+        trap cleanup EXIT
+        tar -C "$staging" -xf -
+        /bin/bash "$staging/install-mac" ' "$mode"
+if [[ $mode == build ]]; then exit 0; fi
+
+units=(mac-mini-audio.service kvm-pause-media.service)
+files=(audio/mac-speaker-bridge media/kvm-pause-media audio/mac-mini-audio.service media/kvm-pause-media.service)
+for cmd in pactl parec busctl journalctl systemctl timeout; do command -v "$cmd" >/dev/null; done
+test -r "$HOME/.local/share/omarchy-node/gate.py" || { echo 'Missing omarchy-node gate.py' >&2; exit 1; }
+backup=""
+failed=0
+for file in "${files[@]}"; do
+    name=${file##*/}
+    case "$name" in
+        *.service) dest="$HOME/.config/systemd/user/$name"; perms=600 ;;
+        *) dest="$HOME/.local/bin/$name"; perms=700 ;;
+    esac
+    if cmp -s "$file" "$dest" && [[ $perms == 600 || -x $dest ]]; then
+        echo "OK $name"
+        continue
+    fi
+    if [[ $mode == check ]]; then
+        echo "Missing or changed: $dest" >&2
+        failed=1
+        continue
+    fi
+    [[ ! -L $dest ]] || { echo "Unexpected symlink: $dest" >&2; exit 1; }
+    mkdir -p "$(dirname "$dest")"
+    if [[ -f $dest ]]; then
+        if [[ -z $backup ]]; then
+            mkdir -p "$HOME/.local/state/omarchy-mac-kvm"
+            backup=$(mktemp -d "$HOME/.local/state/omarchy-mac-kvm/previous.XXXXXXXX")
+            echo "Linux backup: $backup"
+        fi
+        cp -p "$dest" "$backup/"
+    fi
+    tmp=$(mktemp "$dest.XXXXXXXX")
+    install -m "$perms" "$file" "$tmp"
+    mv -f "$tmp" "$dest"
+done
+if [[ $mode == install ]]; then
+    systemctl --user daemon-reload
+    systemctl --user enable "${units[@]}"
+    systemctl --user restart "${units[@]}"
+fi
+for unit in "${units[@]}" lan-mouse-omarchy.service; do
+    echo "$unit"
+    systemctl --user is-enabled "$unit" || failed=1
+    systemctl --user is-active "$unit" || failed=1
+done
+if [[ $mode == install ]]; then
+    for attempt in {1..12}; do
+        pactl get-sink-volume mac_mini_speaker >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+fi
+pactl get-default-sink
+pactl get-sink-mute mac_mini_speaker || failed=1
+ssh -n "${ssh_options[@]}" mac-mini '
+    for attempt in 1 2 3 4 5; do
+        if pgrep -f "^$HOME/.local/share/ser9-audio/player$" >/dev/null; then
+            echo "Mac player running"
+            exit 0
+        fi
+        sleep 1
+    done
+    echo "Mac player offline" >&2
+    exit 1
+' || failed=1
+exit "$failed"

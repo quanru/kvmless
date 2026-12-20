@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Bundle a clean checkout with its two locally built binaries.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+test -z "$(git status --porcelain)" || { echo "Commit changes before packaging." >&2; exit 1; }
+name=kvmless-$(git rev-parse --short HEAD)
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir -p "$stage/$name/target"
+git archive HEAD | tar -xf - -C "$stage/$name"
+install -m755 target/lan-mouse "$stage/$name/target/"
+install -m644 target/receiver-arm64.tar.gz "$stage/$name/target/"
+git rev-parse HEAD >"$stage/$name/REVISION"
+tar -czf "target/$name.tar.gz" -C "$stage" "$name"
+cd target
+sha256sum "$name.tar.gz" >"$name.tar.gz.sha256"
+echo "$name.tar.gz"

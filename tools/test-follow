@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+import importlib.machinery as im, pathlib, tempfile, unittest, contextlib, io, os, subprocess
+from unittest.mock import patch
+root=pathlib.Path(__file__).resolve().parents[1]
+probe=im.SourceFileLoader('probe',str(root/'linux/followkvm')).load_module()
+clip=im.SourceFileLoader('clip',str(root/'linux/followclip')).load_module()
+class Check(unittest.TestCase):
+    def test_drm(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=pathlib.Path(d)/'card1-DP-3'
+            (p/'i2c-8').mkdir(parents=True)
+            (p/'status').write_text('connected')
+            self.assertEqual(probe.connector(None,pathlib.Path(d)),('DP-3',8))
+            (p/'i2c-9').mkdir()
+            with self.assertRaises(ValueError):probe.connector(None,pathlib.Path(d))
+    def test_roundtrip(self):
+        with patch.object(probe,'read',side_effect=[2,None,17,17,17,2,2]),patch.object(probe.time,'sleep'):
+            self.assertEqual(probe.calibrate(0,2),17)
+    def test_wrong_return(self):
+        with patch.object(probe,'read',side_effect=[17,17,5,5]),patch.object(probe.time,'sleep'):
+            with self.assertRaises(ValueError):probe.calibrate(0,2)
+    def test_bad_read(self):
+        for val in ['VCP D6 SNC x01','VCP 60 SNC x00','garbage']:
+            with patch.object(probe.subprocess,'run',return_value=subprocess.CompletedProcess([],0,val)):
+                self.assertIsNone(probe.read(1))
+    def test_install(self):
+        with tempfile.TemporaryDirectory() as d,patch.dict(os.environ,HOME=d):
+            with patch.object(probe.subprocess,'run',wraps=subprocess.run) as call:
+                run=call._mock_wraps
+                call.side_effect=lambda cmd,**kw: None if cmd[0]=='systemctl' else run(cmd,**kw)
+                probe.install('DP-3',2,17,'192.0.2.21',4242,'/usr/bin/true')
+                self.assertIn('remote = 17',(pathlib.Path(d)/'.config/lan-mouse/monitor.toml').read_text())
+                with self.assertRaises(subprocess.CalledProcessError):probe.install('DP-3',2,17,'192.0.2.21',4242,'/usr/bin/true')
+    def test_clip(self):
+        for x in (b'',b'\0',b'\xff',b'x'*262145):
+            with self.assertRaises(clip.Skip):clip.valid(x)
+        with patch.object(clip,'run',return_value=b'text/plain\nx-kde-passwordManagerHint'):
+            with self.assertRaises(clip.Skip):clip.local()
+    def test_events(self):
+        def events():
+            for v in ['false','true','true','false','true','false']:
+                yield clip.json.dumps({'MESSAGE':'monitor: stable input remote='+v,'__MONOTONIC_TIMESTAMP':int(clip.time.monotonic()*1000000)})
+        with patch.object(clip.sp,'Popen') as proc,patch.object(clip,'mark',side_effect=[1,2,3,4,5,6,6,7,7,8]),patch.object(clip,'transfer') as move:
+            proc.return_value.__enter__.return_value.stdout=events()
+            with self.assertRaises(RuntimeError):clip.follow(seed=False)
+            self.assertEqual([c.args for c in move.call_args_list],[(False,2),(True,5)])
+unittest.main()

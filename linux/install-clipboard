@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+alias_name=${1:-mac-mini}
+[[ $alias_name =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || exit 2
+for cmd in wl-paste wl-copy ssh python3 journalctl;do command -v "$cmd" >/dev/null;done
+unit="$HOME/.config/systemd/user/followclip.service"
+dest="$HOME/.local/bin/followclip"
+if [[ -e $unit || -L $unit || -e $dest || -L $dest ]]; then
+    echo "Existing installation, nothing changed." >&2; exit 1
+fi
+ssh -nT -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=4 "$alias_name" 'test -x "$HOME/.local/bin/followkvm-clipboard" && "$HOME/.local/bin/followkvm-clipboard" version --test >/dev/null'
+umask 077
+mkdir -p "$(dirname "$unit")" "$(dirname "$dest")"
+install -m700 followclip "$dest"
+sed "s/^Environment=FOLLOWKVM_HOST=.*/Environment=FOLLOWKVM_HOST=$alias_name/" followclip.service > "$unit"
+systemctl --user daemon-reload
+systemctl --user enable --now followclip.service

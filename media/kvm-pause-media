@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+pause_linux() {
+    local player rest status
+    local path=/org/mpris/MediaPlayer2
+    local interface=org.mpris.MediaPlayer2.Player
+    while read -r player rest; do
+        [[ $player == org.mpris.MediaPlayer2.* ]] || continue
+        status=$(busctl --user --timeout=1s --auto-start=no get-property "$player" "$path" "$interface" PlaybackStatus) || continue
+        if [[ $status == 's "Playing"' ]]; then
+            busctl --user --timeout=1s --auto-start=no call "$player" "$path" "$interface" Pause ||
+                echo "Pause failed for $player" >&2
+        fi
+    done < <(busctl --user --no-legend --no-pager list)
+}
+
+pause_mac() {
+    timeout 5 ssh -nT -o BatchMode=yes -o ConnectTimeout=2 mac-mini '
+        tool=/opt/homebrew/bin/media-control
+        state=$("$tool" get --no-artwork --allow-missing-title) || exit 1
+        if [[ -n "$state" && "$state" != null ]]; then
+            "$tool" pause
+        fi
+    '
+}
+
+follow_switches() {
+    local previous="" event target
+    # The most recent confirmed input seeds the state without replaying a switch.
+    while IFS= read -r event; do
+        case "$event" in
+            *"monitor: stable input remote=true") target=mac ;;
+            *"monitor: stable input remote=false") target=linux ;;
+            *) continue ;;
+        esac
+        if [[ -n $previous && $target != "$previous" ]]; then
+            echo "Pausing media on $previous"
+            "pause_$previous" || echo "Could not pause $previous" >&2
+        fi
+        previous=$target
+    done
+}
+
+watch_inputs() {
+    local journal=(journalctl --user --boot -u lan-mouse-omarchy.service --no-pager --output=cat)
+    local seed cursor
+    seed=$("${journal[@]}" --lines=1 --show-cursor --grep='monitor: stable input remote=(true|false)$') || seed=""
+    if [[ $seed == *"-- cursor: "* ]]; then
+        cursor=${seed##*-- cursor: }
+        echo "${seed%%$'\n'*}"
+        "${journal[@]}" --follow --after-cursor="$cursor" --lines=all
+    else
+        "${journal[@]}" --follow --lines=all
+    fi
+}
+
+watch_inputs | follow_switches

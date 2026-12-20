@@ -1,0 +1,7 @@
+release_bind = ["KeyLeftMeta", "KeyLeftAlt", "KeyS"]
+[[clients]]
+ips = ["192.0.2.10"]
+port = 4243
+position = "right"
+activate_on_startup = true
+[authorized_fingerprints]

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_PROFILE_DEV_DEBUG=0
+cargo build --manifest-path lan-mouse/Cargo.toml --locked --no-default-features \
+    --features layer_shell_capture,wlroots_emulation --bin lan-mouse -j 2
+mkdir -p target
+install -m 755 lan-mouse/target/debug/lan-mouse target/lan-mouse
+strip target/lan-mouse
+target/lan-mouse --version

@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Install kvmless for Omarchy and Apple Silicon from the release directory."""
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+PROJECT = Path(__file__).resolve().parent
+HOME = Path.home()
+ROOT = HOME / ".local/share/omarchy-kvm"
+UNITS = HOME / ".config/systemd/user"
+RECEIPT = ROOT / "installation.json"
+PACK = PROJECT / "target"
+SERVICES = ["lan-mouse-omarchy.service", "mac-mini-audio.service", "kvm-pause-media.service"]
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def output(*args):
+    return run(*args, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def systemctl(*args):
+    run("systemctl", "--user", *args)
+
+
+def mac(host, action, arg="", stream=None):
+    script = (PROJECT / "portable/mac").read_text()
+    command = shlex.join(["/bin/bash", "-c", script, "kvm", action, arg])
+    run("ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=5", host, command, stdin=stream or subprocess.DEVNULL, timeout=75)
+
+
+def monitor(requested):
+    choices = {}
+    for path in Path("/sys/class/drm").glob("card*-*"):
+        status = path / "status"
+        if status.is_file() and status.read_text().strip() == "connected":
+            name = path.name.split("-", 1)[1]
+            choices.setdefault(name, []).extend(p.name[4:] for p in path.glob("i2c-*"))
+    if not requested and len(choices) == 1:
+        requested = next(iter(choices))
+    if len(choices.get(requested, [])) != 1:
+        raise ValueError(f"Choose a monitor with --connector. Found {choices}")
+    if not re.fullmatch("[A-Za-z0-9_-]+", requested):
+        raise ValueError("Invalid display connector")
+    return requested, choices[requested][0]
+
+
+def stable(bus, exclude=None, seconds=60):
+    deadline = time.monotonic() + seconds
+    last = None
+    while time.monotonic() < deadline:
+        try:
+            result = subprocess.run(["ddcutil", "--bus", bus, "getvcp", "60", "--terse"],
+                                    text=True, capture_output=True, timeout=4)
+            match = re.fullmatch(r"VCP 60 SNC x([0-9a-fA-F]{2,4})", result.stdout.strip())
+            value = int(match[1], 16) if match and result.returncode == 0 else None
+        except subprocess.TimeoutExpired:
+            value = None
+        if value and value != 65535 and value != exclude and value == last:
+            return value
+        last = value
+        time.sleep(0.9)
+    raise ValueError("No stable input. Check DDC/CI, I²C access and cables.")
+
+
+def doctor(args):
+    commands = "hyprctl systemctl ddcutil openssl ssh"
+    if not args.input_only:
+        commands += " pactl parec busctl journalctl timeout"
+    missing = [name for name in commands.split() if not shutil.which(name)]
+    if missing:
+        raise ValueError("Missing commands — " + ", ".join(missing))
+    output("hyprctl", "monitors", "-j")
+    systemctl("is-active", "graphical-session.target")
+    if not args.input_only:
+        output("pactl", "info")
+    name, bus = monitor(args.connector)
+    local = stable(bus, seconds=10)
+    print(f"{name} / i2c-{bus} input 0x{local:02x}", flush=True)
+    mac(args.mac, "doctor", "input" if args.input_only else "full")
+    return name, bus, local
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as file:
+        file.write(text)
+
+
+def receiver_payload(directory, input_only):
+    # Authorize only the public certificate digest. The private key stays local.
+    key = directory / "sender.pem"
+    cert = directory / "public.pem"
+    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-nodes", "-subj", "/CN=omarchy-kvm", "-days", "3650", "-keyout", key, "-out", cert)
+    key.write_text(key.read_text().replace("PRIVATE KEY", "PRIVATE_KEY") + cert.read_text())
+    key.chmod(0o400)
+    der = run("openssl", "x509", "-in", cert, "-outform", "DER", stdout=subprocess.PIPE).stdout
+    fingerprint = hashlib.sha256(der).digest().hex(":")
+    cert.unlink()
+    config = directory / "receiver.toml"
+    write(config, f'port = 4243\n[authorized_fingerprints]\n"{fingerprint}" = "Omarchy"\n')
+    payload = directory / "payload.tar"
+    with tarfile.open(PACK / "receiver-arm64.tar.gz") as src, tarfile.open(payload, "w") as dest:
+        for member in src:
+            if member.name == "player" and input_only:
+                continue
+            if not (member.name.startswith("kvmless.app/") or member.name in
+                    ("kvmless.app", "LICENSE", "player")) or ".." in Path(member.name).parts:
+                raise ValueError("Unexpected file in receiver package")
+            if member.isfile():
+                dest.addfile(member, src.extractfile(member))
+            elif not member.isdir():
+                raise ValueError("Invalid receiver file type")
+        dest.add(config, arcname="receiver.toml")
+    return payload
+
+
+def service_text(source):
+    text = (PROJECT / source).read_text()
+    if not (HOME / ".local/share/omarchy-node/gate.py").is_file():
+        text = re.sub(r"^ExecStart=.*? --cwd %h -- ", "ExecStart=", text, flags=re.M)
+    return text.replace("%h/.local/bin/", "%h/.local/share/omarchy-kvm/")
+
+
+def configure(args, name, local, remote):
+    shutil.copy2(PACK / "lan-mouse", ROOT / "lan-mouse")
+    write(ROOT / "monitor.toml", f'connector = "{name}"\nclient = 0\nlocal = {local}\nremote = {remote}\n')
+    bridge = (PROJECT / "linux/omarchy-bridge.toml").read_text()
+    write(ROOT / "omarchy-bridge.toml", bridge.replace("192.0.2.10", str(args.ip)))
+    unit = (PROJECT / "linux" / SERVICES[0]).read_text()
+    unit = unit.replace("%h/.config/lan-mouse/", "%h/.local/share/omarchy-kvm/")
+    unit = unit.replace("%h/.local/lib/lan-mouse/", "%h/.local/share/omarchy-kvm/")
+    write(UNITS / SERVICES[0], unit.replace("omarchy-bridge.pem", "sender.pem"))
+    if args.input_only:
+        return
+    for folder, script, service in [("audio", "mac-speaker-bridge", SERVICES[1]),
+                                    ("media", "kvm-pause-media", SERVICES[2])]:
+        text = (PROJECT / folder / script).read_text()
+        text = text.replace(" mac-mini '", f" {args.mac} '").replace("ser9-audio/player", "omarchy-kvm/player")
+        write(ROOT / script, text)
+        (ROOT / script).chmod(0o700)
+        write(UNITS / service, service_text(Path(folder) / service))
+
+
+def uninstall():
+    if not RECEIPT.is_file() or ROOT.is_symlink():
+        raise ValueError("No installation record. Existing settings preserved.")
+    info = json.loads(RECEIPT.read_text())
+    services = SERVICES[:1] if info["input_only"] else SERVICES
+    for name in services:
+        unit = UNITS / name
+        if unit.is_symlink() or (unit.exists() and "%h/.local/share/omarchy-kvm/" not in unit.read_text()):
+            raise ValueError(f"Check the existing service at {unit}")
+    if info["remote"]:
+        mac(info["mac"], "uninstall", info["id"])
+    if info["sink"] and shutil.which("pactl"):
+        current = subprocess.run(["pactl", "get-default-sink"], text=True, capture_output=True)
+        if current.stdout.strip() == "mac_mini_speaker":
+            subprocess.run(["pactl", "set-default-sink", info["sink"]])
+    backup = Path(tempfile.mkdtemp(prefix="kvm-backup.", dir=ROOT.parent))
+    for name in reversed(services):
+        unit = UNITS / name
+        if unit.exists():
+            systemctl("disable", "--now", name)
+            unit.rename(backup / name)
+    systemctl("daemon-reload")
+    ROOT.rename(backup / "sender")
+    print("Stopped. Pairing and settings saved in", backup)
+
+
+def install(args):
+    if (Path(os.environ["XDG_RUNTIME_DIR"]) / "lan-mouse-socket.sock").exists():
+        raise ValueError("LAN Mouse session detected. Check current settings.")
+    if ROOT.exists() or ROOT.is_symlink():
+        raise ValueError("Installation directory exists. Run ./setup status.")
+    for name in SERVICES[:1] if args.input_only else SERVICES:
+        path = UNITS / name
+        if path.exists() or path.is_symlink() or Path(str(path) + ".d").exists():
+            raise ValueError(f"Existing service at {path}. Installation stopped.")
+    if not os.access(PACK / "lan-mouse", os.X_OK) or not (PACK / "receiver-arm64.tar.gz").is_file():
+        raise ValueError("Use the combined package or build as described in QUICKSTART.md.")
+    output(PACK / "lan-mouse", "--version")
+    name, bus, local = doctor(args)
+    if not args.input_only and any(line.split()[1:2] == ["mac_mini_speaker"]
+                                   for line in output("pactl", "list", "short", "sinks").splitlines()):
+        raise ValueError("Mac virtual audio output already exists.")
+    if not args.ip:
+        connection = output("ssh", "-nT", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                            "-o", "ConnectTimeout=5", args.mac, 'printenv SSH_CONNECTION').split()
+        if len(connection) != 4:
+            raise ValueError("Specify the Mac LAN address with --ip")
+        args.ip = ipaddress.ip_address(connection[2])
+        if args.ip.is_loopback or args.ip.is_link_local:
+            raise ValueError("Specify the Mac LAN address using --ip")
+    mac(args.mac, "preflight")
+    print("Switch to the Mac for about 12 seconds and return to Linux. Each step allows 60 seconds.", flush=True)
+    remote = stable(bus, local)
+    if stable(bus, remote) != local:
+        raise ValueError("Original input not detected. Cancelled.")
+    info = dict(mac=args.mac, id=secrets.token_hex(16), remote=False, input_only=args.input_only,
+                sink="" if args.input_only else output("pactl", "get-default-sink"))
+    ROOT.mkdir(parents=True)
+    write(RECEIPT, json.dumps(info))
+    try:
+        configure(args, name, local, remote)
+        payload = receiver_payload(ROOT, args.input_only)
+        info["remote"] = True
+        temp = ROOT / "pending.json"
+        write(temp, json.dumps(info))
+        temp.replace(RECEIPT)
+        with payload.open("rb") as stream:
+            mac(args.mac, "install", info["id"], stream)
+        payload.unlink()
+        systemctl("daemon-reload")
+        units = SERVICES[:1] if args.input_only else SERVICES
+        systemctl("enable", "--now", *units)
+        time.sleep(2)
+        for unit in units:
+            systemctl("is-active", unit)
+    except (Exception, KeyboardInterrupt):
+        print("Rolling back. If the Mac is offline, run ./setup uninstall after reconnecting.", file=sys.stderr)
+        uninstall()
+        raise
+    print("Service started. Allow Accessibility and Local Network access in Mac Privacy and Security.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version="kvmless " + (PROJECT / "VERSION").read_text().strip())
+    parser.add_argument("action", choices=["doctor", "install", "status", "uninstall"])
+    parser.add_argument("--mac", default="mac-mini", help="SSH host or alias")
+    parser.add_argument("--ip", type=ipaddress.ip_address, help="Mac LAN IP")
+    parser.add_argument("--connector")
+    parser.add_argument("--input-only", action="store_true", help="skip speaker and media control")
+    args = parser.parse_args()
+    if not re.fullmatch(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9_.-]*", args.mac):
+        parser.error("Enter an SSH alias or user@host")
+    os.umask(0o077)
+    if args.action == "doctor":
+        doctor(args)
+    elif args.action == "status":
+        if not RECEIPT.is_file():
+            raise ValueError("No installation found. Check other versions with their own tools.")
+        info = json.loads(RECEIPT.read_text())
+        for name in SERVICES[:1] if info["input_only"] else SERVICES:
+            print(name, output("systemctl", "--user", "is-active", name))
+        mac(info["mac"], "status")
+        if not info["input_only"]:
+            print("Default output", output("pactl", "get-default-sink"))
+    else:
+        lock = Path(os.environ["XDG_RUNTIME_DIR"]) / "omarchy-kvm-install.lock"
+        with lock.open("w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.action == "install":
+                install(args)
+            else:
+                uninstall()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(f"{error.cmd[0]} exited with code {error.returncode}. Check the messages above.")
+    except subprocess.TimeoutExpired:
+        sys.exit("Timed out. Check the network and Mac login.")
+    except (OSError, ValueError, KeyError) as error:
+        sys.exit(str(error))

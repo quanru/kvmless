@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -eu
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d);trap 'rm -rf "$tmp"' EXIT
+export PATH="$tmp:$PATH" XDG_STATE_HOME="$tmp"
+mkdir -p "$tmp/omarchy/indicators"
+cat > "$tmp/loginctl" <<'MOCK'
+#!/bin/sh
+printf 'Active=yes\nLockedHint=%s\nType=wayland\n' "$LOCKED"
+MOCK
+cat > "$tmp/pgrep" <<'MOCK'
+#!/bin/sh
+exit 1
+MOCK
+cat > "$tmp/hyprctl" <<'MOCK'
+#!/bin/sh
+if test "$1" = monitors; then
+ printf '[{"name":"DP-2","disabled":false,"dpmsStatus":%s}]\n' "$POWER"
+else
+ echo "$*" >> "$XDG_STATE_HOME/actions"
+fi
+MOCK
+chmod +x "$tmp"/{loginctl,pgrep,hyprctl}
+export POWER=false LOCKED=no
+deny(){ if linux/display-guard "$1"; then exit 1; fi; test ! -f "$tmp/actions"; }
+deny DP-2
+touch "$tmp/omarchy/indicators/stay-awake"
+LOCKED=yes deny DP-2
+POWER=true deny DP-2
+deny DP-1
+linux/display-guard DP-2
+test "$(cat "$tmp/actions")" = '-q dispatch hl.dsp.dpms({action="on"})'
+echo '5 guard checks passed'

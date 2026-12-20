@@ -1,0 +1,4 @@
+interface:
+  display_name: "kvmless setup"
+  short_description: "Pair Linux and macOS and verify input sharing"
+  default_prompt: "Use $kvmless-setup to check my environment and guide pairing."

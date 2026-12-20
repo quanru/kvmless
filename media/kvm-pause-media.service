@@ -1,0 +1,12 @@
+[Unit]
+Description=Pause media on the computer leaving the shared display
+PartOf=graphical-session.target
+After=graphical-session.target lan-mouse-omarchy.service
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/omarchy-node/gate.py run --kind service --label kvm-media --cwd %h -- %h/.local/bin/kvm-pause-media
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

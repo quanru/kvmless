@@ -1,0 +1,12 @@
+[Unit]
+Description=Share Omarchy keyboard and mouse with Mac mini
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Environment=LAN_MOUSE_MONITOR=%h/.config/lan-mouse/monitor.toml
+ExecStart=%h/.local/lib/lan-mouse/lan-mouse --config %h/.config/lan-mouse/omarchy-bridge.toml --cert-path %h/.local/lib/lan-mouse/omarchy-bridge.pem --capture-backend layer-shell daemon
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

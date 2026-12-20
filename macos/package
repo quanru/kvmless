@@ -1,0 +1,51 @@
+#!/bin/bash
+set -euo pipefail
+# Run on Apple Silicon in an isolated staging directory with a built GTK binary.
+version=$(cat VERSION)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+export PATH=/opt/homebrew/bin:$PATH
+root=$PWD
+app="$root/kvmless.app"
+test ! -e "$app"
+mkdir -p "$app/Contents/"{Resources,MacOS}
+cp lan-mouse/target/debug/lan-mouse "$app/Contents/MacOS/"
+resources="$app/Contents/Resources"
+icons=lan-mouse/target/kvmless.iconset
+mkdir -p "$icons"
+for size in 16 32 128 256 512; do
+    for scale in 1 2; do
+        suffix=""
+        if [[ $scale == 2 ]]; then suffix="@2x"; fi
+        rsvg-convert -w "$((size * scale))" lan-mouse/lan-mouse-gtk/resources/de.feschber.LanMouse.svg \
+            -o "$icons/icon_${size}x${size}${suffix}.png"
+    done
+done
+iconutil -c icns "$icons" -o "$resources/icon.icns"
+rsvg-convert -w 44 macos/menu.svg -o "$resources/menubar-template.png"
+cat >"$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>kvmless</string>
+<key>CFBundleDisplayName</key><string>kvmless</string>
+<key>CFBundleIdentifier</key><string>local.followkvm.receiver</string>
+<key>CFBundleExecutable</key><string>lan-mouse</string>
+<key>CFBundleIconFile</key><string>icon.icns</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSAppSleepDisabled</key><true/>
+<key>NSInputMonitoringUsageDescription</key><string>Use the keyboard and mouse with a paired computer.</string>
+<key>NSBonjourServices</key><array><string>_kvmless._udp</string></array>
+<key>NSLocalNetworkUsageDescription</key><string>Connect to a paired LAN Mouse sender on your network.</string>
+</dict></plist>
+PLIST
+swiftc -O macos/Clipboard.swift -o "$app/Contents/MacOS/followkvm-clipboard"
+codesign -fs - "$app/Contents/MacOS/followkvm-clipboard"
+clang -mmacosx-version-min=15.0 -std=c11 -O2 audio/player.c -framework AudioUnit -framework AudioToolbox -o "$app/Contents/MacOS/kvmless-player"
+codesign -fs - "$app/Contents/MacOS/kvmless-player"
+bash lan-mouse/scripts/copy-macos-dylib.sh -b /opt/homebrew "$app/Contents/MacOS/lan-mouse" >package.log 2>&1
+codesign --verify --strict --deep "$app"
+"$app/Contents/MacOS/lan-mouse" --version
+ditto -c -k --keepParent --norsrc "$app" kvmless-macOS-arm64.zip
+shasum -a 256 kvmless-macOS-arm64.zip

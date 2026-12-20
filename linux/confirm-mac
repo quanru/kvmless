@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -eu
+# Fill in the SSH alias, serial number and HDMI code before use.
+alias_name=mac-mini
+serial=REPLACE_SERIAL
+hdmi=17
+[[ $serial != REPLACE_SERIAL && $serial =~ ^[A-Za-z0-9_-]+$ ]]
+value=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=yes "$alias_name" /opt/homebrew/bin/m1ddc display "serial=$serial" get input) || exit 1
+[[ $value =~ ^[0-9]+$ ]] && (( (10#$value & 255) == hdmi ))

@@ -1,0 +1,20 @@
+target/
+*.log
+*.pem
+*.key
+*.p12
+*.mobileprovision
+.env*
+.DS_Store
+__pycache__/
+
+# Local overrides and generated machine state
+/local/
+*.local.toml
+*.sqlite*
+*.pcap*
+
+._*
+/lan-mouse/screenshots/
+/kvmless.app/
+/kvmless-macOS-arm64.zip

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+triple=x86_64-pc-windows-gnu
+prefix=x86_64-w64-mingw32
+export CARGO_TARGET_DIR="$PWD/target/winbuild" CARGO_PROFILE_DEV_DEBUG=0
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$prefix-gcc"
+cargo build --locked --manifest-path lan-mouse/Cargo.toml --target "$triple" \
+  --no-default-features --bin lan-mouse -j 2
+mkdir -p target/dist
+out="$PWD/target/dist/kvmless-Windows-x64.zip"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+mkdir "$stage/kvmless"
+cp VERSION WINDOWS.zh-CN.md LICENSE "$stage/kvmless/"
+cp WINDOWS.md "$stage/kvmless/README.md"
+exe="$stage/kvmless/kvmless.exe"
+"$prefix-strip" -o "$exe" "$CARGO_TARGET_DIR/$triple/debug/lan-mouse.exe"
+"$prefix-objdump" -p "$exe" >"$stage/imports"
+grep -qi 'GetVCPFeatureAndVCPFeatureReply' "$stage/imports"
+if grep -Eiq 'DLL Name:.*(libgcc|libwinpthread|libstdc\+\+)' "$stage/imports"; then
+    echo "Unexpected MinGW runtime dependency" >&2
+    exit 1
+fi
+(cd "$stage" && zip -q -r package.zip kvmless)
+unzip -tq "$stage/package.zip"
+mv "$stage/package.zip" "$out"
+sha256sum "$out"

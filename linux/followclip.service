@@ -1,0 +1,11 @@
+[Unit]
+Description=kvmless text clipboard on confirmed display changes
+After=graphical-session.target lan-mouse-omarchy.service
+PartOf=graphical-session.target
+[Service]
+Environment=FOLLOWKVM_HOST=mac-mini
+ExecStart=%h/.local/bin/followclip watch
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Isolated Wayland receiver and synthetic sender. Never use the caller's desktop.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bin="${KVMLESS_TEST_BINARY:-$PWD/target/lan-mouse}"
+launcher="${KVMLESS_TEST_LAUNCHER:-$PWD/linux/kvmless}"
+tmp=$(mktemp -d)
+export XDG_RUNTIME_DIR="$tmp/receiver"
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK LAN_MOUSE_MONITOR
+mkdir -m700 "$tmp/receiver" "$tmp/sender"
+export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+sway -c /dev/null >"$tmp/sway.log" 2>&1 &
+desktop=$!
+cleanup() {
+    if [[ -n ${receiver:-} ]]; then
+        kill -TERM -- "-$receiver" 2>/dev/null || true
+        wait "$receiver" || true
+    fi
+    if [[ -n ${keyboard:-} ]];then kill "$keyboard" 2>/dev/null || true;wait "$keyboard" || true;fi
+    kill "$desktop" 2>/dev/null || true
+    wait "$desktop" || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+for i in {1..80}; do
+    for f in "$XDG_RUNTIME_DIR"/wayland-*;do
+        if [[ -S $f ]];then export WAYLAND_DISPLAY=${f##*/};break 2;fi
+    done
+    sleep .1
+done
+test -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-none}"
+if [[ ${WITH_KEYBOARD:-0} == 1 ]];then
+    wtype -s 9000 >"$tmp/wtype.log" 2>&1 &
+    keyboard=$!
+    sleep .3
+fi
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=test \
+    -keyout "$tmp/key" -out "$tmp/cert" 2>/dev/null
+sed 's/PRIVATE KEY/PRIVATE_KEY/g' "$tmp/key" >"$tmp/sender.pem"
+cat "$tmp/cert" >>"$tmp/sender.pem"
+openssl x509 -in "$tmp/cert" -noout -fingerprint -sha256 | cut -d= -f2 >"$tmp/public"
+if echo invalid | "$launcher" receive --binary "$bin" 2>/dev/null; then exit 1; fi
+port=$(python3 -c 'import socket;s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM);s.bind(("::",0));print(s.getsockname()[1])')
+setsid "$launcher" receive --binary "$bin" --port "$port" <"$tmp/public" >"$tmp/recv.log" 2>&1 &
+receiver=$!
+for i in {1..50};do test -S "$XDG_RUNTIME_DIR/lan-mouse-socket.sock" && break; sleep .1;done
+test -S "$XDG_RUNTIME_DIR/lan-mouse-socket.sock"
+cat >"$tmp/send.toml" <<CONFIG
+port = 0
+[[clients]]
+ips = ["127.0.0.1"]
+port = $port
+position = "left"
+activate_on_startup = true
+CONFIG
+XDG_RUNTIME_DIR="$tmp/sender" timeout 4 "$bin" --config "$tmp/send.toml" --cert-path "$tmp/sender.pem" \
+    --capture-backend dummy --emulation-backend dummy daemon >"$tmp/send.log" 2>&1 || test $? = 124
+grep -q 'connected @' "$tmp/send.log"
+grep -q 'using emulation backend: wlroots' "$tmp/recv.log"
+if [[ ${WITH_KEYBOARD:-0} == 1 ]];then
+    if grep -q 'fallback XKB' "$tmp/recv.log"; then exit 1; fi
+else
+    grep -q 'fallback XKB' "$tmp/recv.log"
+fi
+echo 'Isolated sender connection and Linux wlroots backend OK'

@@ -1,0 +1,13 @@
+[Unit]
+Description=Forward desktop audio to the Mac mini speaker
+After=pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service wireplumber.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/omarchy-node/gate.py run --kind service --label mac-speaker --cwd %h -- %h/.local/bin/mac-speaker-bridge
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
